@@ -411,9 +411,15 @@ def detect_intent(
     context = context or {}
     fields = fields or []
 
+    # Fast deterministic rule-based matching first (<1ms) for common farmer commands
+    rule_res = _detect_with_rules(text, context, fields)
+    if rule_res.intent != INTENT_UNKNOWN:
+        return rule_res
+
+    # Fall back to Sarvam LLM only for complex/unrecognized natural language utterances
     if use_llm and settings.has_sarvam_key:
         llm_res = _detect_with_sarvam_llm(text, context, fields)
         if llm_res is not None and llm_res.intent != INTENT_UNKNOWN:
             return llm_res
 
-    return _detect_with_rules(text, context, fields)
+    return rule_res

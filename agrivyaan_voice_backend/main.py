@@ -1,7 +1,9 @@
+import time
 from typing import List, Optional
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.concurrency import run_in_threadpool
 
 from config import settings
 from database import init_db
@@ -63,6 +65,7 @@ def process_command(command: CommandRequest):
         text=command.text,
         language=command.language,
         session_id=command.session_id,
+        selected_field_id=command.selected_field_id,
     )
 
     audio_base64: Optional[str] = None
@@ -92,6 +95,7 @@ async def process_voice(
     file: UploadFile = File(...),
     language: str = Form("hi-IN"),
     session_id: str = Form("default"),
+    selected_field_id: Optional[int] = Form(None),
     generate_audio: bool = Form(True),
 ):
     if not settings.has_sarvam_key:
@@ -103,14 +107,21 @@ async def process_voice(
             ),
         )
 
+    t0 = time.perf_counter()
     audio_bytes = await file.read()
     if not audio_bytes:
         raise HTTPException(status_code=400, detail="Uploaded audio file is empty.")
 
+    print(
+        f"[VOICE] Received {len(audio_bytes)} bytes ({file.filename}, {file.content_type}), lang={language}",
+        flush=True,
+    )
+
     try:
-        transcript = transcribe_audio(
+        transcript = await run_in_threadpool(
+            transcribe_audio,
             audio_bytes=audio_bytes,
-            filename=file.filename or "recording.wav",
+            filename=file.filename or "recording.m4a",
             language=language,
             content_type=file.content_type,
         )
@@ -119,10 +130,20 @@ async def process_voice(
     except SarvamAPIError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
-    result = handle_user_turn(
+    t_stt = time.perf_counter()
+    print(f"[VOICE] STT ({t_stt - t0:.2f}s): {transcript!r}", flush=True)
+
+    result = await run_in_threadpool(
+        handle_user_turn,
         text=transcript,
         language=language,
         session_id=session_id,
+        selected_field_id=selected_field_id,
+    )
+    t_nlu = time.perf_counter()
+    print(
+        f"[VOICE] NLU ({t_nlu - t_stt:.2f}s): intent={result['intent']} state={result['state']}",
+        flush=True,
     )
 
     audio_base64: Optional[str] = None
@@ -131,12 +152,15 @@ async def process_voice(
 
     if generate_audio:
         try:
-            audio_base64, audio_format = synthesize_speech(
+            audio_base64, audio_format = await run_in_threadpool(
+                synthesize_speech,
                 result["response_text"],
                 language=language,
             )
+            print(f"[VOICE] TTS ({time.perf_counter() - t_nlu:.2f}s) ready", flush=True)
         except (SarvamConfigError, SarvamAPIError) as exc:
             tts_error = str(exc)
+            print(f"[VOICE] TTS error: {tts_error}", flush=True)
 
     return AssistantResponse(
         **result,

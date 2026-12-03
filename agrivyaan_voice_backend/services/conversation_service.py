@@ -146,12 +146,20 @@ def handle_user_turn(
     text: str,
     language: str = "hi-IN",
     session_id: str = "default",
+    selected_field_id: Optional[int] = None,
     use_llm: bool = True,
     db_path: str | None = None,
 ) -> Dict[str, Any]:
     lang = _lang_bucket(language)
     ctx = get_session_context(session_id, db_path)
     fields = booking_service.list_fields(db_path)
+
+    if selected_field_id is not None and not ctx.get("selected_field_id"):
+        preselected = booking_service.get_field_by_id(selected_field_id, db_path)
+        if preselected:
+            ctx["selected_field_id"] = preselected["id"]
+            ctx["selected_field_name"] = preselected["name"]
+            ctx["selected_field_size"] = preselected["size_acres"]
 
     detected = detect_intent(text, context=ctx, fields=fields, use_llm=use_llm)
     intent = detected.intent
@@ -389,18 +397,27 @@ def handle_user_turn(
         if detected.scheduled_time:
             ctx["scheduled_time"] = detected.scheduled_time
 
-        # Ask only for missing required info: Field -> Date -> Confirmation
+        # Ask clearly for missing info: Field -> Date & Time -> Confirmation
         if not ctx.get("selected_field_id"):
             ctx["last_question_slot"] = "field"
             state = "waiting_for_field"
             action = "ask_field"
             summary = _build_field_list_text(fields, lang)
             if lang == "hi":
-                response_text = f"बिल्कुल! आप किस खेत के लिए ड्रोन बुक करना चाहते हैं? आपके खेत: {summary}।"
+                response_text = (
+                    f"बिल्कुल! आप किस खेत के लिए ड्रोन बुक करना चाहते हैं ({summary}), "
+                    f"और किस तारीख व समय पर?"
+                )
             elif lang == "hinglish":
-                response_text = f"Bilkul! Aap kis khet ke liye drone book karna chahte hain? Aapke khet: {summary}."
+                response_text = (
+                    f"Bilkul! Aap kis khet ke liye drone book karna chahte hain ({summary}), "
+                    f"aur kis date aur time par?"
+                )
             else:
-                response_text = f"Sure! Which field would you like to book the drone for? Available fields: {summary}."
+                response_text = (
+                    f"Sure! Which field would you like to book ({summary}), "
+                    f"and what date and time?"
+                )
             suggestions = [f["name"] for f in fields]
 
         elif not ctx.get("scheduled_date"):
@@ -408,17 +425,54 @@ def handle_user_turn(
             state = "waiting_for_date"
             action = "ask_date"
             if lang == "hi":
-                response_text = f"ठीक है, {ctx['selected_field_name']} के लिए। क्या आप कल ड्रोन स्कैन करवाना चाहते हैं या किसी और दिन?"
+                response_text = (
+                    f"ठीक है, {ctx['selected_field_name']} के लिए। "
+                    f"आपको ड्रोन किस तारीख और किस समय पर बुक करना है? (जैसे: कल सुबह 9 बजे)"
+                )
             elif lang == "hinglish":
-                response_text = f"Theek hai, {ctx['selected_field_name']} ke liye. Kya aap kal drone scan karwana chahte hain?"
+                response_text = (
+                    f"Theek hai, {ctx['selected_field_name']} ke liye. "
+                    f"Aapko drone kis date aur kis time par book karna hai? (Jaise: kal subah 9 baje)"
+                )
             else:
-                response_text = f"Got it, for {ctx['selected_field_name']}. Would you like the drone scan tomorrow, or another date?"
+                response_text = (
+                    f"Got it, for {ctx['selected_field_name']}. "
+                    f"When would you like to book the drone — please tell me the date and time (e.g., tomorrow morning 9 AM)?"
+                )
             suggestions = (
-                ["हाँ, कल", "आज", "परसों"]
+                ["कल सुबह 9 बजे", "आज शाम 5 बजे", "परसों दोपहर 2 बजे"]
                 if lang == "hi"
-                else ["Haan, kal", "Aaj", "Parso"]
+                else ["Kal subah 9 baje", "Aaj shaam 5 baje", "Parso dopahar 2 baje"]
                 if lang == "hinglish"
-                else ["Yes, tomorrow", "Today", "Day after tomorrow"]
+                else ["Tomorrow morning 9 AM", "Today evening 5 PM", "Day after tomorrow"]
+            )
+
+        elif not ctx.get("scheduled_time"):
+            ctx["last_question_slot"] = "time"
+            state = "waiting_for_date"
+            action = "ask_time"
+            date_label = _format_friendly_date(ctx["scheduled_date"], lang)
+            if lang == "hi":
+                response_text = (
+                    f"ठीक है, {date_label} को {ctx['selected_field_name']} के लिए। "
+                    f"आप किस समय ड्रोन चाहते हैं — सुबह, दोपहर या शाम?"
+                )
+            elif lang == "hinglish":
+                response_text = (
+                    f"Theek hai, {date_label} ko {ctx['selected_field_name']} ke liye. "
+                    f"Aap kis time par drone chahte hain — subah, dopahar ya shaam?"
+                )
+            else:
+                response_text = (
+                    f"Got it, {date_label} for {ctx['selected_field_name']}. "
+                    f"What time do you prefer — morning, afternoon, or evening?"
+                )
+            suggestions = (
+                ["सुबह 9 बजे", "दोपहर 2 बजे", "शाम 5 बजे"]
+                if lang == "hi"
+                else ["Subah 9 baje", "Dopahar 2 baje", "Shaam 5 baje"]
+                if lang == "hinglish"
+                else ["Morning 9 AM", "Afternoon 2 PM", "Evening 5 PM"]
             )
 
         else:

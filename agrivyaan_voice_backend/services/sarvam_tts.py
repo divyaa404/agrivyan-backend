@@ -48,7 +48,7 @@ def synthesize_speech(text: str, language: str = "hi-IN") -> Tuple[str, str]:
             settings.SARVAM_TTS_URL,
             headers=headers,
             json=payload,
-            timeout=30,
+            timeout=12,
         )
     except requests.RequestException as exc:
         raise SarvamAPIError(f"Failed to reach Sarvam TTS API: {exc}") from exc

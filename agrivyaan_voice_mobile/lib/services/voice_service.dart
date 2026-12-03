@@ -62,17 +62,16 @@ class VoiceService {
     await stopPlayback();
 
     final tempDir = await getTemporaryDirectory();
-    final fileName = 'farmer_voice_${DateTime.now().millisecondsSinceEpoch}.wav';
+    final fileName = 'farmer_voice_${DateTime.now().millisecondsSinceEpoch}.m4a';
     final path = '${tempDir.path}/$fileName';
 
     try {
       await _recorder.start(
         const RecordConfig(
-          encoder: AudioEncoder.wav,
+          encoder: AudioEncoder.aacLc,
           sampleRate: 16000,
+          bitRate: 64000,
           numChannels: 1,
-          echoCancel: true,
-          noiseSuppress: true,
         ),
         path: path,
       );
@@ -89,7 +88,10 @@ class VoiceService {
       throw VoiceException('No active recording found.');
     }
     try {
-      final path = await _recorder.stop();
+      final path = await _recorder.stop().timeout(
+        const Duration(seconds: 5),
+        onTimeout: () => _currentRecordingPath,
+      );
       _isRecording = false;
       final finalPath = path ?? _currentRecordingPath;
       if (finalPath == null) {

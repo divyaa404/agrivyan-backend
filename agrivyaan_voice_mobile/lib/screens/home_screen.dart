@@ -19,13 +19,19 @@ class HomeScreen extends StatefulWidget {
   State<HomeScreen> createState() => _HomeScreenState();
 }
 
-class _HomeScreenState extends State<HomeScreen> {
+class _HomeScreenState extends State<HomeScreen>
+    with SingleTickerProviderStateMixin {
   late final ApiService _apiService;
   late final VoiceService _voiceService;
+  late final TabController _tabController;
   final TextEditingController _textController = TextEditingController();
   final ScrollController _scrollController = ScrollController();
 
   final List<ChatMessage> _messages = [];
+  List<FieldModel> _fields = [];
+  List<BookingModel> _bookings = [];
+  int? _selectedFieldId;
+
   AssistantLanguage _selectedLanguage = AssistantLanguage.hindi;
   VoiceFlowState _flowState = VoiceFlowState.idle;
 
@@ -35,6 +41,7 @@ class _HomeScreenState extends State<HomeScreen> {
   bool _backendHealthy = false;
   bool _sarvamConfigured = false;
   bool _isPlayingAudio = false;
+  bool _loadingRecords = false;
   List<String> _quickSuggestions = [];
 
   StreamSubscription<PlayerState>? _playerSub;
@@ -42,6 +49,7 @@ class _HomeScreenState extends State<HomeScreen> {
   @override
   void initState() {
     super.initState();
+    _tabController = TabController(length: 2, vsync: this);
     _apiService = widget.apiService ?? ApiService();
     _voiceService = widget.voiceService ?? VoiceService();
     _playerSub = _voiceService.playerStateStream.listen((playerState) {
@@ -62,11 +70,13 @@ class _HomeScreenState extends State<HomeScreen> {
       _quickSuggestions = _defaultSuggestions(savedLang);
     });
     await _checkServerHealth(silent: true);
+    await _refreshFarmData(silent: true);
   }
 
   @override
   void dispose() {
     _playerSub?.cancel();
+    _tabController.dispose();
     _textController.dispose();
     _scrollController.dispose();
     _voiceService.dispose();
@@ -114,6 +124,35 @@ class _HomeScreenState extends State<HomeScreen> {
         if (!silent) {
           _errorMessage = e.message;
           _flowState = VoiceFlowState.error;
+        } else {
+          _errorMessage =
+              'Backend offline at ${_apiService.baseUrl}. Start uvicorn on port 8000 or tap Settings.';
+        }
+      });
+    }
+  }
+
+  Future<void> _refreshFarmData({bool silent = false}) async {
+    if (!mounted) return;
+    setState(() => _loadingRecords = true);
+    try {
+      final results = await Future.wait([
+        _apiService.getFields(),
+        _apiService.getBookings(),
+      ]);
+      if (!mounted) return;
+      setState(() {
+        _fields = results[0] as List<FieldModel>;
+        _bookings = results[1] as List<BookingModel>;
+        _backendHealthy = true;
+        _loadingRecords = false;
+      });
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _loadingRecords = false;
+        if (!silent) {
+          _errorMessage = e.message;
         }
       });
     }
@@ -127,6 +166,14 @@ class _HomeScreenState extends State<HomeScreen> {
       }
     });
     _apiService.saveLanguage(lang);
+  }
+
+  FieldModel? get _selectedField {
+    if (_selectedFieldId == null) return null;
+    for (final f in _fields) {
+      if (f.id == _selectedFieldId) return f;
+    }
+    return null;
   }
 
   Future<void> _startListening() async {
@@ -172,6 +219,7 @@ class _HomeScreenState extends State<HomeScreen> {
         audioFile: audioFile,
         language: _selectedLanguage.apiCode,
         sessionId: _sessionId,
+        selectedFieldId: _selectedFieldId,
       );
       await _handleBackendResponse(
         userText: response.transcript ?? '(Voice message)',
@@ -188,6 +236,12 @@ class _HomeScreenState extends State<HomeScreen> {
       setState(() {
         _flowState = VoiceFlowState.error;
         _errorMessage = e.message;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _flowState = VoiceFlowState.error;
+        _errorMessage = 'Voice request failed: $e';
       });
     } finally {
       if (audioFile != null && await audioFile.exists()) {
@@ -225,6 +279,7 @@ class _HomeScreenState extends State<HomeScreen> {
         text: text,
         language: _selectedLanguage.apiCode,
         sessionId: _sessionId,
+        selectedFieldId: _selectedFieldId,
         generateAudio: true,
       );
       await _handleBackendResponse(
@@ -237,6 +292,12 @@ class _HomeScreenState extends State<HomeScreen> {
       setState(() {
         _flowState = VoiceFlowState.error;
         _errorMessage = e.message;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _flowState = VoiceFlowState.error;
+        _errorMessage = 'Could not get reply: $e';
       });
     }
   }
@@ -263,8 +324,13 @@ class _HomeScreenState extends State<HomeScreen> {
       }
     });
 
-    await Future<void>.delayed(const Duration(milliseconds: 120));
+    await Future<void>.delayed(const Duration(milliseconds: 100));
     if (!mounted) return;
+
+    final ctxFieldId = response.context['selected_field_id'];
+    if (ctxFieldId is int) {
+      _selectedFieldId = ctxFieldId;
+    }
 
     final nextState = _mapBackendState(response);
     final assistantMsg = ChatMessage(
@@ -292,6 +358,9 @@ class _HomeScreenState extends State<HomeScreen> {
       }
     });
     _scrollToBottom();
+
+    // Keep Fields & Drone Bookings section in sync with SQLite
+    unawaited(_refreshFarmData(silent: true));
 
     if (assistantMsg.hasAudio) {
       try {
@@ -368,7 +437,9 @@ class _HomeScreenState extends State<HomeScreen> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     const Text(
-                      'Use 10.0.2.2:8000 for Android Emulator, or your computer LAN IP (e.g. http://192.168.1.10:8000) for a physical phone.',
+                      '• Android Emulator: http://10.0.2.2:8000\n'
+                      '• Physical phone (USB via adb reverse): http://127.0.0.1:8000\n'
+                      '• Physical phone (Wi-Fi): http://<YOUR_PC_IP>:8000',
                       style: TextStyle(fontSize: 13),
                     ),
                     const SizedBox(height: 12),
@@ -376,7 +447,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       controller: controller,
                       decoration: const InputDecoration(
                         labelText: 'Server URL',
-                        hintText: 'http://192.168.1.10:8000',
+                        hintText: 'http://192.168.0.100:8000',
                         border: OutlineInputBorder(),
                       ),
                       keyboardType: TextInputType.url,
@@ -384,11 +455,18 @@ class _HomeScreenState extends State<HomeScreen> {
                     const SizedBox(height: 8),
                     Wrap(
                       spacing: 8,
+                      runSpacing: 6,
                       children: [
                         ActionChip(
                           label: const Text('Emulator (10.0.2.2)'),
                           onPressed: () {
                             controller.text = ApiService.defaultEmulatorUrl;
+                          },
+                        ),
+                        ActionChip(
+                          label: const Text('USB (127.0.0.1)'),
+                          onPressed: () {
+                            controller.text = 'http://127.0.0.1:8000';
                           },
                         ),
                       ],
@@ -452,142 +530,11 @@ class _HomeScreenState extends State<HomeScreen> {
                       Navigator.of(dialogContext).pop();
                     }
                     await _checkServerHealth();
+                    await _refreshFarmData(silent: true);
                   },
                   child: const Text('Save'),
                 ),
               ],
-            );
-          },
-        );
-      },
-    );
-  }
-
-  Future<void> _openFarmRecordsSheet() async {
-    showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      showDragHandle: true,
-      builder: (sheetContext) {
-        return FutureBuilder<List<dynamic>>(
-          future: Future.wait([
-            _apiService.getFields(),
-            _apiService.getBookings(),
-          ]),
-          builder: (context, snapshot) {
-            if (snapshot.connectionState == ConnectionState.waiting) {
-              return const Padding(
-                padding: EdgeInsets.all(32),
-                child: Center(child: CircularProgressIndicator()),
-              );
-            }
-            if (snapshot.hasError) {
-              return Padding(
-                padding: const EdgeInsets.all(24),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    const Icon(Icons.cloud_off, size: 40, color: Colors.red),
-                    const SizedBox(height: 12),
-                    Text(
-                      snapshot.error.toString(),
-                      textAlign: TextAlign.center,
-                      style: const TextStyle(fontSize: 16),
-                    ),
-                  ],
-                ),
-              );
-            }
-
-            final fields = snapshot.data![0] as List<FieldModel>;
-            final bookings = snapshot.data![1] as List<BookingModel>;
-
-            return DraggableScrollableSheet(
-              expand: false,
-              initialChildSize: 0.65,
-              maxChildSize: 0.9,
-              builder: (context, scrollCtrl) {
-                return ListView(
-                  controller: scrollCtrl,
-                  padding: const EdgeInsets.fromLTRB(20, 8, 20, 24),
-                  children: [
-                    Text(
-                      'My Fields (${fields.length})',
-                      style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                            fontWeight: FontWeight.bold,
-                          ),
-                    ),
-                    const SizedBox(height: 8),
-                    for (final f in fields)
-                      Card(
-                        child: ListTile(
-                          leading: const CircleAvatar(
-                            backgroundColor: Color(0xFFE8F5E9),
-                            child: Icon(Icons.grass, color: Color(0xFF2E7D32)),
-                          ),
-                          title: Text(
-                            f.name,
-                            style: const TextStyle(fontWeight: FontWeight.w600),
-                          ),
-                          subtitle: Text(
-                            '${f.sizeAcres} acres • ${f.cropType} • ${f.location}',
-                          ),
-                        ),
-                      ),
-                    const SizedBox(height: 16),
-                    Text(
-                      'Drone Bookings (${bookings.length})',
-                      style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                            fontWeight: FontWeight.bold,
-                          ),
-                    ),
-                    const SizedBox(height: 8),
-                    if (bookings.isEmpty)
-                      const Card(
-                        child: Padding(
-                          padding: EdgeInsets.all(16),
-                          child: Text(
-                            'No drone bookings yet. Press the mic and say "Book a drone for my farm".',
-                          ),
-                        ),
-                      )
-                    else
-                      for (final b in bookings)
-                        Card(
-                          child: ListTile(
-                            leading: CircleAvatar(
-                              backgroundColor: b.status.contains('Confirmed')
-                                  ? const Color(0xFFE8F5E9)
-                                  : const Color(0xFFFFF3E0),
-                              child: Icon(
-                                Icons.airplanemode_active_rounded,
-                                color: b.status.contains('Confirmed')
-                                    ? const Color(0xFF2E7D32)
-                                    : Colors.orange.shade800,
-                              ),
-                            ),
-                            title: Text(
-                              '${b.bookingCode} • ${b.fieldName}',
-                              style:
-                                  const TextStyle(fontWeight: FontWeight.w600),
-                            ),
-                            subtitle: Text(
-                              '${b.scheduledDate} (${b.scheduledTime})\nStatus: ${b.status}',
-                            ),
-                            isThreeLine: true,
-                            trailing: b.isSimulated
-                                ? const Chip(
-                                    label: Text(
-                                      'Simulated',
-                                      style: TextStyle(fontSize: 11),
-                                    ),
-                                  )
-                                : null,
-                          ),
-                        ),
-                  ],
-                );
-              },
             );
           },
         );
@@ -639,11 +586,6 @@ class _HomeScreenState extends State<HomeScreen> {
         ),
         actions: [
           IconButton(
-            tooltip: 'My Fields & Bookings',
-            onPressed: _openFarmRecordsSheet,
-            icon: const Icon(Icons.assignment_outlined),
-          ),
-          IconButton(
             tooltip: 'Clear Conversation',
             onPressed: _clearConversation,
             icon: const Icon(Icons.delete_sweep_rounded),
@@ -654,31 +596,290 @@ class _HomeScreenState extends State<HomeScreen> {
             icon: const Icon(Icons.settings_rounded),
           ),
         ],
-      ),
-      body: SafeArea(
-        child: Column(
-          children: [
-            _buildTopBar(),
-            if (_errorMessage != null) _buildErrorBanner(),
-            Expanded(
-              child: _messages.isEmpty
-                  ? _buildWelcomeEmptyState()
-                  : ListView.builder(
-                      controller: _scrollController,
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 14,
-                        vertical: 10,
-                      ),
-                      itemCount: _messages.length,
-                      itemBuilder: (context, index) =>
-                          _buildMessageBubble(_messages[index]),
-                    ),
+        bottom: TabBar(
+          controller: _tabController,
+          indicatorColor: Colors.white,
+          indicatorWeight: 3,
+          labelColor: Colors.white,
+          unselectedLabelColor: Colors.white70,
+          labelStyle: const TextStyle(
+            fontSize: 14,
+            fontWeight: FontWeight.bold,
+          ),
+          tabs: [
+            const Tab(
+              icon: Icon(Icons.mic_rounded, size: 20),
+              text: 'Voice Assistant',
             ),
-            if (_quickSuggestions.isNotEmpty && !isRecording && !isBusy)
-              _buildSuggestionChips(),
-            _buildBottomControls(isRecording: isRecording, isBusy: isBusy),
+            Tab(
+              icon: const Icon(Icons.landscape_rounded, size: 20),
+              text: 'Fields & Bookings (${_bookings.length})',
+            ),
           ],
         ),
+      ),
+      body: SafeArea(
+        child: TabBarView(
+          controller: _tabController,
+          children: [
+            _buildVoiceTab(isRecording: isRecording, isBusy: isBusy),
+            _buildFieldsAndBookingsTab(),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildVoiceTab({required bool isRecording, required bool isBusy}) {
+    return Column(
+      children: [
+        _buildTopBar(),
+        _buildFarmSummaryStrip(),
+        if (_errorMessage != null) _buildErrorBanner(),
+        Expanded(
+          child: _messages.isEmpty
+              ? _buildWelcomeEmptyState()
+              : ListView.builder(
+                  controller: _scrollController,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 10,
+                  ),
+                  itemCount: _messages.length,
+                  itemBuilder: (context, index) =>
+                      _buildMessageBubble(_messages[index]),
+                ),
+        ),
+        if (_quickSuggestions.isNotEmpty && !isRecording && !isBusy)
+          _buildSuggestionChips(),
+        _buildBottomControls(isRecording: isRecording, isBusy: isBusy),
+      ],
+    );
+  }
+
+  Widget _buildFarmSummaryStrip() {
+    final selected = _selectedField;
+    final latestBooking = _bookings.isNotEmpty ? _bookings.first : null;
+    return InkWell(
+      onTap: () => _tabController.animateTo(1),
+      child: Container(
+        width: double.infinity,
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+        color: const Color(0xFFEFF7EE),
+        child: Row(
+          children: [
+            const Icon(Icons.grass, size: 18, color: Color(0xFF1B5E20)),
+            const SizedBox(width: 6),
+            Expanded(
+              child: Text(
+                selected != null
+                    ? 'Field: ${selected.name} (${selected.sizeAcres} ac)'
+                    : 'Fields: ${_fields.length} (Tap to pick)',
+                style: const TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                  color: Color(0xFF1B5E20),
+                ),
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+            const SizedBox(width: 8),
+            const Icon(
+              Icons.airplanemode_active_rounded,
+              size: 16,
+              color: Color(0xFF2E7D32),
+            ),
+            const SizedBox(width: 4),
+            Text(
+              latestBooking != null
+                  ? '${latestBooking.bookingCode}: ${latestBooking.status.split(' ').first}'
+                  : 'No bookings',
+              style: TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.w600,
+                color: Colors.green.shade900,
+              ),
+            ),
+            const Icon(Icons.chevron_right_rounded, size: 18),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildFieldsAndBookingsTab() {
+    return RefreshIndicator(
+      onRefresh: () => _refreshFarmData(silent: false),
+      child: ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Text(
+                'My Fields (${_fields.length})',
+                style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                      fontWeight: FontWeight.bold,
+                      color: const Color(0xFF1B5E20),
+                    ),
+              ),
+              TextButton.icon(
+                onPressed: _loadingRecords
+                    ? null
+                    : () => _refreshFarmData(silent: false),
+                icon: const Icon(Icons.refresh_rounded),
+                label: const Text('Refresh'),
+              ),
+            ],
+          ),
+          const Text(
+            'Tap a field below to select it for your next voice booking:',
+            style: TextStyle(fontSize: 13, color: Colors.black54),
+          ),
+          const SizedBox(height: 8),
+          if (_fields.isEmpty)
+            const Card(
+              child: Padding(
+                padding: EdgeInsets.all(16),
+                child: Text('No fields loaded. Check backend connection in Settings.'),
+              ),
+            )
+          else
+            for (final f in _fields)
+              Card(
+                color: _selectedFieldId == f.id
+                    ? const Color(0xFFE8F5E9)
+                    : Colors.white,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(14),
+                  side: BorderSide(
+                    color: _selectedFieldId == f.id
+                        ? const Color(0xFF2E7D32)
+                        : Colors.grey.shade200,
+                    width: _selectedFieldId == f.id ? 2 : 1,
+                  ),
+                ),
+                child: ListTile(
+                  onTap: () {
+                    setState(() {
+                      _selectedFieldId =
+                          _selectedFieldId == f.id ? null : f.id;
+                    });
+                  },
+                  leading: CircleAvatar(
+                    backgroundColor: const Color(0xFFE8F5E9),
+                    child: Icon(
+                      _selectedFieldId == f.id
+                          ? Icons.check_circle_rounded
+                          : Icons.grass,
+                      color: const Color(0xFF2E7D32),
+                    ),
+                  ),
+                  title: Text(
+                    f.name,
+                    style: const TextStyle(
+                      fontWeight: FontWeight.bold,
+                      fontSize: 16,
+                    ),
+                  ),
+                  subtitle: Text(
+                    '${f.sizeAcres} acres • ${f.cropType} • ${f.location}',
+                  ),
+                  trailing: _selectedFieldId == f.id
+                      ? const Chip(
+                          label: Text('Selected'),
+                          backgroundColor: Color(0xFF2E7D32),
+                          labelStyle: TextStyle(color: Colors.white),
+                        )
+                      : OutlinedButton(
+                          onPressed: () {
+                            setState(() => _selectedFieldId = f.id);
+                            _tabController.animateTo(0);
+                          },
+                          child: const Text('Select'),
+                        ),
+                ),
+              ),
+          const SizedBox(height: 20),
+          Text(
+            'Drone Bookings (${_bookings.length})',
+            style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                  fontWeight: FontWeight.bold,
+                  color: const Color(0xFF1B5E20),
+                ),
+          ),
+          const SizedBox(height: 8),
+          if (_bookings.isEmpty)
+            Card(
+              color: Colors.white,
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'No drone bookings yet.',
+                      style: TextStyle(
+                        fontWeight: FontWeight.bold,
+                        fontSize: 16,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    const Text(
+                      'Switch to Voice Assistant, tap the mic, and say "Book a drone for me".',
+                    ),
+                    const SizedBox(height: 10),
+                    FilledButton.icon(
+                      style: FilledButton.styleFrom(
+                        backgroundColor: const Color(0xFF2E7D32),
+                      ),
+                      onPressed: () => _tabController.animateTo(0),
+                      icon: const Icon(Icons.mic_rounded),
+                      label: const Text('Go to Voice Assistant'),
+                    ),
+                  ],
+                ),
+              ),
+            )
+          else
+            for (final b in _bookings)
+              Card(
+                color: Colors.white,
+                child: ListTile(
+                  leading: CircleAvatar(
+                    backgroundColor: b.status.contains('Confirmed')
+                        ? const Color(0xFFE8F5E9)
+                        : b.status.contains('Cancelled')
+                            ? Colors.red.shade50
+                            : const Color(0xFFFFF3E0),
+                    child: Icon(
+                      Icons.airplanemode_active_rounded,
+                      color: b.status.contains('Confirmed')
+                          ? const Color(0xFF2E7D32)
+                          : b.status.contains('Cancelled')
+                              ? Colors.red.shade700
+                              : Colors.orange.shade800,
+                    ),
+                  ),
+                  title: Text(
+                    '${b.bookingCode} • ${b.fieldName} (${b.fieldSizeAcres} ac)',
+                    style: const TextStyle(fontWeight: FontWeight.bold),
+                  ),
+                  subtitle: Text(
+                    'Date: ${b.scheduledDate} • ${b.scheduledTime}\nStatus: ${b.status}',
+                  ),
+                  isThreeLine: true,
+                  trailing: b.isSimulated
+                      ? const Chip(
+                          label: Text(
+                            'Simulated',
+                            style: TextStyle(fontSize: 11),
+                          ),
+                        )
+                      : null,
+                ),
+              ),
+        ],
       ),
     );
   }
@@ -814,6 +1015,11 @@ class _HomeScreenState extends State<HomeScreen> {
             TextButton(
               onPressed: openAppSettings,
               child: const Text('Settings'),
+            )
+          else if (!_backendHealthy)
+            TextButton(
+              onPressed: _openSettingsDialog,
+              child: const Text('Server URL'),
             ),
           IconButton(
             onPressed: () {
@@ -846,20 +1052,20 @@ class _HomeScreenState extends State<HomeScreen> {
         children: [
           const SizedBox(height: 12),
           CircleAvatar(
-            radius: 38,
+            radius: 36,
             backgroundColor: const Color(0xFFE8F5E9),
             child: Icon(
               Icons.agriculture_rounded,
-              size: 44,
+              size: 40,
               color: Colors.green.shade800,
             ),
           ),
-          const SizedBox(height: 14),
+          const SizedBox(height: 12),
           Text(
             greeting,
             textAlign: TextAlign.center,
             style: const TextStyle(
-              fontSize: 19,
+              fontSize: 18,
               fontWeight: FontWeight.bold,
               color: Color(0xFF1B5E20),
             ),

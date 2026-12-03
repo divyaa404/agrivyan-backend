@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:http/http.dart' as http;
+import 'package:http/io_client.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/assistant_models.dart';
@@ -25,6 +26,16 @@ class ApiService {
   String _baseUrl = defaultEmulatorUrl;
 
   String get baseUrl => _baseUrl;
+
+  http.Client _createClient({
+    Duration connectionTimeout = const Duration(seconds: 4),
+  }) {
+    final ioClient = HttpClient()
+      ..connectionTimeout = connectionTimeout
+      // Bypass system HTTP proxy for direct LAN / emulator backend connections
+      ..findProxy = (_) => 'DIRECT';
+    return IOClient(ioClient);
+  }
 
   Future<void> loadSettings() async {
     final prefs = await SharedPreferences.getInstance();
@@ -65,10 +76,11 @@ class ApiService {
   Uri _uri(String path) => Uri.parse('$_baseUrl$path');
 
   Future<Map<String, dynamic>> checkHealth() async {
+    final client = _createClient(connectionTimeout: const Duration(seconds: 3));
     try {
-      final resp = await http
+      final resp = await client
           .get(_uri('/health'))
-          .timeout(const Duration(seconds: 6));
+          .timeout(const Duration(seconds: 4));
       if (resp.statusCode >= 400) {
         throw ApiException(
           'Server responded with status ${resp.statusCode}.',
@@ -78,15 +90,17 @@ class ApiService {
       return jsonDecode(resp.body) as Map<String, dynamic>;
     } on TimeoutException {
       throw ApiException(
-        'Cannot reach the server at $_baseUrl (timed out). Check that the backend is running.',
+        'Cannot reach $_baseUrl (timed out). If using a real phone, set your PC IP in Server URL and allow port 8000 in Windows Firewall.',
       );
     } on SocketException {
       throw ApiException(
-        'Unable to connect to $_baseUrl. Make sure the FastAPI server is running and your phone/emulator can reach it.',
+        'Cannot connect to $_baseUrl. Make sure uvicorn is running with --host 0.0.0.0 --port 8000 and Server URL matches your PC IP.',
       );
     } catch (e) {
       if (e is ApiException) rethrow;
       throw ApiException('Connection error: $e');
+    } finally {
+      client.close();
     }
   }
 
@@ -94,30 +108,44 @@ class ApiService {
     required File audioFile,
     required String language,
     required String sessionId,
+    int? selectedFieldId,
   }) async {
+    // Fast fail in 3 seconds if the backend itself is unreachable
+    await checkHealth();
+
+    final client = _createClient(connectionTimeout: const Duration(seconds: 5));
     try {
       final request = http.MultipartRequest('POST', _uri('/voice'));
       request.fields['language'] = language;
       request.fields['session_id'] = sessionId;
       request.fields['generate_audio'] = 'true';
+      if (selectedFieldId != null) {
+        request.fields['selected_field_id'] = selectedFieldId.toString();
+      }
       request.files.add(
         await http.MultipartFile.fromPath('file', audioFile.path),
       );
 
-      final streamed = await request.send().timeout(const Duration(seconds: 40));
-      final resp = await http.Response.fromStream(streamed);
+      final streamed = await client
+          .send(request)
+          .timeout(const Duration(seconds: 25));
+      final resp = await http.Response.fromStream(
+        streamed,
+      ).timeout(const Duration(seconds: 25));
       return _parseAssistantResponse(resp);
     } on TimeoutException {
       throw ApiException(
-        'Voice processing took too long. Please check your internet and server connection.',
+        'Server at $_baseUrl was reached, but Sarvam AI voice processing timed out (>25s). Check your PC internet connection.',
       );
     } on SocketException {
       throw ApiException(
-        'Server unavailable at $_baseUrl. Please start the backend or update the Backend URL in Settings.',
+        'Lost connection to $_baseUrl while sending audio.',
       );
     } catch (e) {
       if (e is ApiException) rethrow;
       throw ApiException('Could not send voice recording: $e');
+    } finally {
+      client.close();
     }
   }
 
@@ -125,10 +153,12 @@ class ApiService {
     required String text,
     required String language,
     required String sessionId,
+    int? selectedFieldId,
     bool generateAudio = true,
   }) async {
+    final client = _createClient(connectionTimeout: const Duration(seconds: 4));
     try {
-      final resp = await http
+      final resp = await client
           .post(
             _uri('/command'),
             headers: {'Content-Type': 'application/json'},
@@ -136,40 +166,49 @@ class ApiService {
               'text': text,
               'language': language,
               'session_id': sessionId,
+              'selected_field_id': ?selectedFieldId,
               'generate_audio': generateAudio,
             }),
           )
-          .timeout(const Duration(seconds: 30));
+          .timeout(const Duration(seconds: 20));
       return _parseAssistantResponse(resp);
     } on TimeoutException {
-      throw ApiException('Server took too long to reply. Please try again.');
+      throw ApiException(
+        'Text command timed out contacting $_baseUrl. Check backend connection.',
+      );
     } on SocketException {
       throw ApiException(
-        'Server unavailable at $_baseUrl. Please check the Backend URL in Settings.',
+        'Server unavailable at $_baseUrl. Please check the Server URL in Settings.',
       );
     } catch (e) {
       if (e is ApiException) rethrow;
       throw ApiException('Could not send message: $e');
+    } finally {
+      client.close();
     }
   }
 
   Future<void> resetConversation(String sessionId) async {
+    final client = _createClient(connectionTimeout: const Duration(seconds: 3));
     try {
-      await http
+      await client
           .post(
             _uri('/conversation/reset'),
             headers: {'Content-Type': 'application/json'},
             body: jsonEncode({'session_id': sessionId}),
           )
-          .timeout(const Duration(seconds: 6));
+          .timeout(const Duration(seconds: 5));
     } catch (_) {
       // Safe best-effort reset when clearing local chat
+    } finally {
+      client.close();
     }
   }
 
   Future<List<FieldModel>> getFields() async {
+    final client = _createClient(connectionTimeout: const Duration(seconds: 4));
     try {
-      final resp = await http
+      final resp = await client
           .get(_uri('/fields'))
           .timeout(const Duration(seconds: 8));
       if (resp.statusCode >= 400) {
@@ -179,14 +218,19 @@ class ApiService {
       return list
           .map((item) => FieldModel.fromJson(item as Map<String, dynamic>))
           .toList();
+    } on TimeoutException {
+      throw ApiException('Timed out loading fields from $_baseUrl.');
     } on SocketException {
       throw ApiException('Server unavailable at $_baseUrl.');
+    } finally {
+      client.close();
     }
   }
 
   Future<List<BookingModel>> getBookings() async {
+    final client = _createClient(connectionTimeout: const Duration(seconds: 4));
     try {
-      final resp = await http
+      final resp = await client
           .get(_uri('/bookings'))
           .timeout(const Duration(seconds: 8));
       if (resp.statusCode >= 400) {
@@ -196,8 +240,12 @@ class ApiService {
       return list
           .map((item) => BookingModel.fromJson(item as Map<String, dynamic>))
           .toList();
+    } on TimeoutException {
+      throw ApiException('Timed out loading bookings from $_baseUrl.');
     } on SocketException {
       throw ApiException('Server unavailable at $_baseUrl.');
+    } finally {
+      client.close();
     }
   }
 

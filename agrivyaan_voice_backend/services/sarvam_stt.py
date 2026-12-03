@@ -18,11 +18,10 @@ class SarvamAPIError(RuntimeError):
 def _map_stt_params(language: str) -> dict:
     lang = (language or "hi-IN").strip().lower()
     if lang in ("en", "en-in", "english"):
-        return {"language_code": "en-IN", "mode": "transcribe"}
-    if lang in ("hinglish", "en-hi", "hi-en"):
-        # Saaras v4 codemix outputs Romanized/code-mixed Hindi+English cleanly
-        return {"language_code": "hi-IN", "mode": "codemix"}
-    return {"language_code": "hi-IN", "mode": "transcribe"}
+        # Omit language_code so Saaras v4 auto-detects any spoken language while keeping clean text
+        return {"mode": "transcribe"}
+    # Codemix without forced language_code allows Hindi, Hinglish, English, and regional languages
+    return {"mode": "codemix"}
 
 
 def transcribe_audio(
@@ -62,8 +61,9 @@ def transcribe_audio(
     data = {
         "model": settings.SARVAM_STT_MODEL,
         "mode": stt_params["mode"],
-        "language_code": stt_params["language_code"],
     }
+    if "language_code" in stt_params:
+        data["language_code"] = stt_params["language_code"]
     files = {
         "file": (filename, audio_bytes, guessed_type),
     }
@@ -74,7 +74,7 @@ def transcribe_audio(
             headers=headers,
             data=data,
             files=files,
-            timeout=30,
+            timeout=12,
         )
     except requests.RequestException as exc:
         raise SarvamAPIError(f"Failed to reach Sarvam STT API: {exc}") from exc

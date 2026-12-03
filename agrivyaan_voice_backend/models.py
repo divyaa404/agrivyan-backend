@@ -12,6 +12,10 @@ class CommandRequest(BaseModel):
         default="default",
         description="Conversation session identifier for context retention",
     )
+    selected_field_id: Optional[int] = Field(
+        default=None,
+        description="Optional field ID pre-selected in the app UI",
+    )
     generate_audio: bool = Field(
         default=False,
         description="Whether to synthesize TTS audio for the response",
